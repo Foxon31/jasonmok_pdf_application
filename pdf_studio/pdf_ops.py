@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -23,6 +24,35 @@ class PdfMeta:
 class PdfService:
     """Handles PDF import, preview rendering, and export operations."""
 
+    def __init__(self) -> None:
+        self._document_cache: dict[Path, fitz.Document] = {}
+        self._thumbnail_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+        self._thumbnail_cache_limit = 512
+
+    def close(self) -> None:
+        for document in self._document_cache.values():
+            try:
+                document.close()
+            except Exception:
+                pass
+        self._document_cache.clear()
+        self._thumbnail_cache.clear()
+
+    def _get_document(self, path: Path) -> fitz.Document:
+        resolved = path.resolve()
+        document = self._document_cache.get(resolved)
+        if document is None or document.is_closed:
+            document = fitz.open(resolved)
+            self._document_cache[resolved] = document
+        return document
+
+    def _cache_thumbnail(self, key: tuple[str, int, int], png_bytes: bytes) -> bytes:
+        self._thumbnail_cache[key] = png_bytes
+        self._thumbnail_cache.move_to_end(key)
+        if len(self._thumbnail_cache) > self._thumbnail_cache_limit:
+            self._thumbnail_cache.popitem(last=False)
+        return png_bytes
+
     def inspect(self, path: Path) -> PdfMeta:
         try:
             reader = PdfReader(str(path))
@@ -45,12 +75,18 @@ class PdfService:
         return pages
 
     def render_page_thumbnail(self, page: PageRef, zoom: float = 0.22) -> bytes:
+        cache_key = (str(page.source_path.resolve()), page.page_index, int(zoom * 1000))
+        cached = self._thumbnail_cache.get(cache_key)
+        if cached is not None:
+            self._thumbnail_cache.move_to_end(cache_key)
+            return cached
+
         try:
-            with fitz.open(page.source_path) as doc:
-                p = doc[page.page_index]
-                matrix = fitz.Matrix(zoom, zoom)
-                pix = p.get_pixmap(matrix=matrix, alpha=False)
-                return pix.tobytes("png")
+            doc = self._get_document(page.source_path)
+            p = doc.load_page(page.page_index)
+            matrix = fitz.Matrix(zoom, zoom)
+            pix = p.get_pixmap(matrix=matrix, alpha=False)
+            return self._cache_thumbnail(cache_key, pix.tobytes("png"))
         except Exception as exc:
             raise PdfProcessingError(
                 f"Could not render thumbnail for {page.source_name} page {page.page_index + 1}."

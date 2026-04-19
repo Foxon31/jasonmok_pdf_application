@@ -3,13 +3,17 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QPoint, Qt, QSettings, QSize
+from PySide6.QtCore import Qt, QSettings, QSize, QTimer, Signal
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QIcon, QImage, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QAbstractItemView,
     QFileDialog,
+    QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -18,17 +22,23 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSlider,
     QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
     QToolBar,
     QVBoxLayout,
     QWidget,
+    QHeaderView,
+    QSplitter,
     QInputDialog,
 )
 
-from .models import PageRef
+from .models import ExportBatch, PageRef
 from .pdf_ops import PdfProcessingError, PdfService, parse_page_ranges
 
 
 class PageListWidget(QListWidget):
+    orderChanged = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         self.setViewMode(QListWidget.IconMode)
@@ -37,9 +47,32 @@ class PageListWidget(QListWidget):
         self.setMovement(QListWidget.Snap)
         self.setWrapping(True)
         self.setResizeMode(QListWidget.Adjust)
-        self.setSpacing(10)
+        self.setSpacing(14)
         self.setWordWrap(True)
         self.setAcceptDrops(True)
+        self.setDragEnabled(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropOverwriteMode(False)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setUniformItemSizes(True)
+        self.setLayoutMode(QListWidget.Batched)
+        self.setBatchSize(24)
+        self.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.setAutoScroll(True)
+        self.setAutoScrollMargin(28)
+
+    def update_thumbnail_metrics(self, zoom_level: float) -> None:
+        icon_width = max(96, int(595 * zoom_level))
+        icon_height = max(136, int(842 * zoom_level))
+        icon_size = QSize(icon_width, icon_height)
+        self.setIconSize(icon_size)
+        self.setGridSize(QSize(icon_width + 28, icon_height + 88))
+        self.doItemsLayout()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        super().dropEvent(event)
+        if event.isAccepted():
+            self.orderChanged.emit()
 
 
 class MainWindow(QMainWindow):
@@ -54,8 +87,14 @@ class MainWindow(QMainWindow):
         self.zoom_level = 0.22
 
         self.workspace_pages: list[PageRef] = []
+        self.export_batches: list[ExportBatch] = []
         self.undo_stack: list[list[PageRef]] = []
         self.redo_stack: list[list[PageRef]] = []
+        self._refreshing_batch_table = False
+        self._thumbnail_generation = 0
+        self._zoom_refresh_timer = QTimer(self)
+        self._zoom_refresh_timer.setSingleShot(True)
+        self._zoom_refresh_timer.timeout.connect(lambda: self.refresh_page_view(keep_scroll=True))
 
         self._build_ui()
         self._build_toolbar()
@@ -71,11 +110,18 @@ class MainWindow(QMainWindow):
         left.addWidget(QLabel("Imported files"))
         left.addWidget(self.file_list)
 
-        self.page_list = PageListWidget()
-        self.page_list.model().rowsMoved.connect(self.on_page_reordered)
         right = QVBoxLayout()
-        right.addWidget(QLabel("Workspace pages (drag to reorder)"))
-        right.addWidget(self.page_list)
+        workspace_splitter = QSplitter(Qt.Vertical)
+
+        workspace_panel = QWidget()
+        workspace_layout = QVBoxLayout(workspace_panel)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.addWidget(QLabel("Workspace pages (drag to reorder)"))
+
+        self.page_list = PageListWidget()
+        self.page_list.update_thumbnail_metrics(self.zoom_level)
+        self.page_list.orderChanged.connect(self.on_page_reordered)
+        workspace_layout.addWidget(self.page_list)
 
         zoom_row = QHBoxLayout()
         zoom_row.addWidget(QLabel("Thumbnail zoom"))
@@ -84,15 +130,65 @@ class MainWindow(QMainWindow):
         self.zoom_slider.setValue(int(self.zoom_level * 100))
         self.zoom_slider.valueChanged.connect(self.on_zoom_changed)
         zoom_row.addWidget(self.zoom_slider)
-        right.addLayout(zoom_row)
+        workspace_layout.addLayout(zoom_row)
+
+        batch_panel = QGroupBox("Batch Export Queue")
+        batch_layout = QVBoxLayout(batch_panel)
+        batch_layout.addWidget(QLabel("Capture the current page selection into named PDF outputs and export them to one folder."))
+
+        self.batch_table = QTableWidget(0, 3)
+        self.batch_table.setHorizontalHeaderLabels(["File name", "Pages", "Summary"])
+        self.batch_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.batch_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.batch_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.batch_table.verticalHeader().setVisible(False)
+        self.batch_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.batch_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.batch_table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.batch_table.itemChanged.connect(self.on_batch_item_changed)
+        batch_layout.addWidget(self.batch_table)
+
+        batch_button_row = QHBoxLayout()
+        self.btn_add_batch = QPushButton("Add Selection As File")
+        self.btn_add_batch.clicked.connect(self.add_batch_from_selection)
+        self.btn_replace_batch = QPushButton("Replace Selected Batch")
+        self.btn_replace_batch.clicked.connect(self.replace_selected_batch_pages)
+        self.btn_remove_batch = QPushButton("Remove Batch")
+        self.btn_remove_batch.clicked.connect(self.remove_selected_batch)
+        batch_button_row.addWidget(self.btn_add_batch)
+        batch_button_row.addWidget(self.btn_replace_batch)
+        batch_button_row.addWidget(self.btn_remove_batch)
+        batch_layout.addLayout(batch_button_row)
+
+        folder_form = QFormLayout()
+        folder_row = QHBoxLayout()
+        self.batch_output_dir = QLineEdit()
+        self.batch_output_dir.setPlaceholderText("Choose one output folder for all batch files")
+        initial_batch_dir = self.settings.value("batch_output_dir", self.settings.value("last_save_dir", str(Path.home())))
+        self.batch_output_dir.setText(str(initial_batch_dir))
+        browse_output_dir = QPushButton("Browse")
+        browse_output_dir.clicked.connect(self.choose_batch_output_dir)
+        folder_row.addWidget(self.batch_output_dir)
+        folder_row.addWidget(browse_output_dir)
+        folder_form.addRow("Output folder", folder_row)
+        batch_layout.addLayout(folder_form)
+
+        workspace_splitter.addWidget(workspace_panel)
+        workspace_splitter.addWidget(batch_panel)
+        workspace_splitter.setStretchFactor(0, 4)
+        workspace_splitter.setStretchFactor(1, 2)
+        right.addWidget(workspace_splitter, stretch=1)
 
         action_row = QHBoxLayout()
         self.btn_merge = QPushButton("Export merged PDF")
         self.btn_merge.clicked.connect(self.export_merged)
         self.btn_split = QPushButton("Split / Extract")
         self.btn_split.clicked.connect(self.export_split)
+        self.btn_export_batches = QPushButton("Export Batch Queue")
+        self.btn_export_batches.clicked.connect(self.export_batch_queue)
         action_row.addWidget(self.btn_merge)
         action_row.addWidget(self.btn_split)
+        action_row.addWidget(self.btn_export_batches)
         right.addLayout(action_row)
 
         layout.addLayout(left)
@@ -183,12 +279,64 @@ class MainWindow(QMainWindow):
         self.refresh_page_view()
         self.statusBar().showMessage(f"Loaded {len(self.workspace_pages)} workspace pages")
 
-    def refresh_page_view(self) -> None:
+    def refresh_page_view(self, keep_scroll: bool = False) -> None:
+        self._thumbnail_generation += 1
+        generation = self._thumbnail_generation
+        selected_pages = self.selected_page_keys()
+        scroll_x = self.page_list.horizontalScrollBar().value() if keep_scroll else 0
+        scroll_y = self.page_list.verticalScrollBar().value() if keep_scroll else 0
+
+        self.page_list.update_thumbnail_metrics(self.zoom_level)
         self.page_list.clear()
         for idx, page_ref in enumerate(self.workspace_pages, start=1):
             item = QListWidgetItem()
-            item.setText(f"#{idx}\n{page_ref.source_name}\nPage {page_ref.page_index + 1}")
+            item.setText(self.page_text(idx, page_ref))
+            item.setTextAlignment(Qt.AlignHCenter)
             item.setData(Qt.UserRole, page_ref)
+            item.setSizeHint(self.page_list.gridSize())
+            self.page_list.addItem(item)
+
+        self.restore_selection(selected_pages)
+        if keep_scroll:
+            self.page_list.horizontalScrollBar().setValue(scroll_x)
+            self.page_list.verticalScrollBar().setValue(scroll_y)
+        QTimer.singleShot(0, lambda: self.render_visible_thumbnails(generation, 0))
+
+    def page_text(self, index: int, page_ref: PageRef) -> str:
+        return f"#{index}\n{page_ref.source_name}\nPage {page_ref.page_index + 1}"
+
+    def page_key(self, page_ref: PageRef) -> tuple[str, int, int]:
+        return (str(page_ref.source_path.resolve()), page_ref.page_index, page_ref.rotation)
+
+    def selected_page_keys(self) -> set[tuple[str, int, int]]:
+        keys: set[tuple[str, int, int]] = set()
+        for item in self.page_list.selectedItems():
+            page_ref = item.data(Qt.UserRole)
+            if page_ref is not None:
+                keys.add(self.page_key(page_ref))
+        return keys
+
+    def restore_selection(self, page_keys: set[tuple[str, int, int]]) -> None:
+        if not page_keys:
+            return
+        for i in range(self.page_list.count()):
+            item = self.page_list.item(i)
+            page_ref = item.data(Qt.UserRole)
+            if page_ref is not None and self.page_key(page_ref) in page_keys:
+                item.setSelected(True)
+
+    def render_visible_thumbnails(self, generation: int, start_index: int) -> None:
+        if generation != self._thumbnail_generation:
+            return
+
+        end_index = min(start_index + 12, self.page_list.count())
+        for index in range(start_index, end_index):
+            item = self.page_list.item(index)
+            if item is None:
+                continue
+            page_ref = item.data(Qt.UserRole)
+            if page_ref is None:
+                continue
             try:
                 png_bytes = self.pdf_service.render_page_thumbnail(page_ref, zoom=self.zoom_level)
                 image = QImage.fromData(png_bytes)
@@ -197,10 +345,17 @@ class MainWindow(QMainWindow):
                     from PySide6.QtGui import QTransform
 
                     pixmap = pixmap.transformed(QTransform().rotate(page_ref.rotation))
+                pixmap = pixmap.scaled(
+                    self.page_list.iconSize(),
+                    Qt.KeepAspectRatio,
+                    Qt.SmoothTransformation,
+                )
                 item.setIcon(QIcon(pixmap))
             except PdfProcessingError:
                 item.setIcon(self.style().standardIcon(self.style().SP_FileIcon))
-            self.page_list.addItem(item)
+
+        if end_index < self.page_list.count():
+            QTimer.singleShot(0, lambda: self.render_visible_thumbnails(generation, end_index))
 
     def collect_pages_from_ui(self) -> list[PageRef]:
         pages: list[PageRef] = []
@@ -211,15 +366,214 @@ class MainWindow(QMainWindow):
         return pages
 
     def on_page_reordered(self) -> None:
-        self.workspace_pages = self.collect_pages_from_ui()
-        self.refresh_page_view()
+        reordered_pages = self.collect_pages_from_ui()
+        if reordered_pages == self.workspace_pages:
+            return
+        self.undo_stack.append([page.copy() for page in self.workspace_pages])
+        self.redo_stack.clear()
+        self.workspace_pages = reordered_pages
+        self.refresh_page_labels()
+        self.statusBar().showMessage("Pages reordered")
+
+    def refresh_page_labels(self) -> None:
+        for index in range(self.page_list.count()):
+            item = self.page_list.item(index)
+            page_ref = item.data(Qt.UserRole)
+            if page_ref is not None:
+                item.setText(self.page_text(index + 1, page_ref))
 
     def on_zoom_changed(self, value: int) -> None:
         self.zoom_level = value / 100.0
-        self.refresh_page_view()
+        self.page_list.update_thumbnail_metrics(self.zoom_level)
+        for index in range(self.page_list.count()):
+            item = self.page_list.item(index)
+            if item is not None:
+                item.setSizeHint(self.page_list.gridSize())
+        self._zoom_refresh_timer.start(120)
 
     def selected_indexes(self) -> list[int]:
         return sorted(index.row() for index in self.page_list.selectionModel().selectedIndexes())
+
+    def selected_pages(self) -> list[PageRef]:
+        pages = self.collect_pages_from_ui()
+        return [pages[i].copy() for i in self.selected_indexes()]
+
+    def unique_batch_name(self, base_name: str = "selection") -> str:
+        existing = {batch.name.casefold() for batch in self.export_batches}
+        candidate = base_name.strip() or "selection"
+        if candidate.casefold() not in existing:
+            return candidate
+        suffix = 2
+        while f"{candidate}_{suffix:02}".casefold() in existing:
+            suffix += 1
+        return f"{candidate}_{suffix:02}"
+
+    def batch_summary(self, pages: list[PageRef]) -> str:
+        source_names = sorted({page.source_name for page in pages})
+        if not source_names:
+            return "No pages"
+        if len(source_names) == 1:
+            return f"{source_names[0]}"
+        preview = ", ".join(source_names[:2])
+        if len(source_names) > 2:
+            preview += f" +{len(source_names) - 2} more"
+        return preview
+
+    def refresh_batch_table(self) -> None:
+        self._refreshing_batch_table = True
+        self.batch_table.blockSignals(True)
+        current_row = self.batch_table.currentRow()
+        self.batch_table.setRowCount(len(self.export_batches))
+        for row, batch in enumerate(self.export_batches):
+            name_item = QTableWidgetItem(batch.name)
+            name_item.setData(Qt.UserRole, row)
+            pages_item = QTableWidgetItem(str(len(batch.pages)))
+            pages_item.setFlags(pages_item.flags() & ~Qt.ItemIsEditable)
+            summary_item = QTableWidgetItem(self.batch_summary(batch.pages))
+            summary_item.setFlags(summary_item.flags() & ~Qt.ItemIsEditable)
+            self.batch_table.setItem(row, 0, name_item)
+            self.batch_table.setItem(row, 1, pages_item)
+            self.batch_table.setItem(row, 2, summary_item)
+        self.batch_table.blockSignals(False)
+        self._refreshing_batch_table = False
+        if self.export_batches:
+            row_to_select = min(max(current_row, 0), len(self.export_batches) - 1)
+            self.batch_table.selectRow(row_to_select)
+
+    def selected_batch_index(self) -> int | None:
+        row = self.batch_table.currentRow()
+        if 0 <= row < len(self.export_batches):
+            return row
+        return None
+
+    def add_batch_from_selection(self) -> None:
+        selected = self.selected_pages()
+        if not selected:
+            QMessageBox.information(self, "No selection", "Select pages in the workspace first.")
+            return
+        batch = ExportBatch(name=self.unique_batch_name(), pages=selected)
+        self.export_batches.append(batch)
+        self.refresh_batch_table()
+        self.batch_table.selectRow(len(self.export_batches) - 1)
+        self.statusBar().showMessage(f"Added batch '{batch.name}'")
+
+    def replace_selected_batch_pages(self) -> None:
+        batch_index = self.selected_batch_index()
+        if batch_index is None:
+            QMessageBox.information(self, "No batch", "Select a batch row to replace.")
+            return
+        selected = self.selected_pages()
+        if not selected:
+            QMessageBox.information(self, "No selection", "Select pages in the workspace first.")
+            return
+        self.export_batches[batch_index].pages = selected
+        self.refresh_batch_table()
+        self.batch_table.selectRow(batch_index)
+        self.statusBar().showMessage(f"Updated batch '{self.export_batches[batch_index].name}'")
+
+    def remove_selected_batch(self) -> None:
+        batch_index = self.selected_batch_index()
+        if batch_index is None:
+            return
+        removed = self.export_batches.pop(batch_index)
+        self.refresh_batch_table()
+        self.statusBar().showMessage(f"Removed batch '{removed.name}'")
+
+    def on_batch_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._refreshing_batch_table or item.column() != 0:
+            return
+        row = item.row()
+        if not (0 <= row < len(self.export_batches)):
+            return
+        updated_name = item.text().strip()
+        if not updated_name:
+            updated_name = self.unique_batch_name("selection")
+        self.export_batches[row].name = updated_name
+        if item.text() != updated_name:
+            self._refreshing_batch_table = True
+            self.batch_table.blockSignals(True)
+            item.setText(updated_name)
+            self.batch_table.blockSignals(False)
+            self._refreshing_batch_table = False
+
+    def choose_batch_output_dir(self) -> None:
+        initial_dir = self.batch_output_dir.text().strip() or self.settings.value("batch_output_dir", str(Path.home()))
+        output_dir = QFileDialog.getExistingDirectory(self, "Select batch export folder", initial_dir)
+        if not output_dir:
+            return
+        self.batch_output_dir.setText(output_dir)
+        self.settings.setValue("batch_output_dir", output_dir)
+
+    def sanitize_output_name(self, name: str) -> str:
+        sanitized = "".join("_" if ch in '<>:"/\\|?*' else ch for ch in name.strip())
+        sanitized = sanitized.rstrip(". ")
+        return sanitized or "selection"
+
+    def export_batch_queue(self) -> None:
+        if not self.export_batches:
+            QMessageBox.information(self, "No batch files", "Add one or more batch rows first.")
+            return
+
+        output_dir_text = self.batch_output_dir.text().strip()
+        if not output_dir_text:
+            self.choose_batch_output_dir()
+            output_dir_text = self.batch_output_dir.text().strip()
+            if not output_dir_text:
+                return
+
+        output_dir = Path(output_dir_text)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        self.batch_output_dir.setText(str(output_dir))
+        self.settings.setValue("batch_output_dir", str(output_dir))
+        self.settings.setValue("last_save_dir", str(output_dir))
+
+        export_targets: list[tuple[ExportBatch, Path]] = []
+        seen_names: set[str] = set()
+        for batch in self.export_batches:
+            sanitized_name = self.sanitize_output_name(batch.name)
+            candidate_key = sanitized_name.casefold()
+            if candidate_key in seen_names:
+                QMessageBox.warning(self, "Duplicate names", "Batch file names must be unique before exporting.")
+                return
+            if not batch.pages:
+                QMessageBox.warning(self, "Empty batch", f"'{batch.name}' has no pages assigned.")
+                return
+            seen_names.add(candidate_key)
+            export_targets.append((batch, output_dir / f"{sanitized_name}.pdf"))
+
+        existing_targets = [target for _, target in export_targets if target.exists()]
+        if existing_targets:
+            overwrite = QMessageBox.question(
+                self,
+                "Overwrite files?",
+                f"{len(existing_targets)} output file(s) already exist in {output_dir}.\nOverwrite them?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if overwrite != QMessageBox.Yes:
+                return
+
+        progress = QProgressDialog("Exporting batch queue...", "Cancel", 0, len(export_targets), self)
+        progress.setWindowModality(Qt.WindowModal)
+        for index, (batch, target) in enumerate(export_targets, start=1):
+            if progress.wasCanceled():
+                break
+            progress.setValue(index - 1)
+            progress.setLabelText(f"Exporting {target.name}...")
+            try:
+                self.pdf_service.merge_pages(batch.pages, target)
+            except Exception as exc:
+                QMessageBox.critical(self, "Batch export error", f"Could not export {target.name}.\n\n{exc}")
+                self.statusBar().showMessage("Batch export failed")
+                return
+        progress.setValue(len(export_targets))
+
+        if progress.wasCanceled():
+            self.statusBar().showMessage("Batch export canceled")
+            return
+
+        self.statusBar().showMessage(f"Exported {len(export_targets)} files to {output_dir}")
+        QMessageBox.information(self, "Batch export complete", f"Exported {len(export_targets)} files to\n{output_dir}")
 
     def delete_selected_pages(self) -> None:
         indexes = self.selected_indexes()
@@ -362,6 +716,10 @@ class MainWindow(QMainWindow):
         self.workspace_pages = self.redo_stack.pop()
         self.refresh_page_view()
         self.statusBar().showMessage("Redo")
+
+    def closeEvent(self, event) -> None:
+        self.pdf_service.close()
+        super().closeEvent(event)
 
 
 def main() -> None:

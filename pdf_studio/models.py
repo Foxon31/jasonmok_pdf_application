@@ -22,3 +22,14 @@ class PageRef:
             page_label=self.page_label,
             rotation=self.rotation,
         )
+
+
+@dataclass
+class ExportBatch:
+    """A named output PDF assembled from a snapshot of selected pages."""
+
+    name: str
+    pages: list[PageRef]
+
+    def copy(self) -> "ExportBatch":
+        return ExportBatch(name=self.name, pages=[page.copy() for page in self.pages])
